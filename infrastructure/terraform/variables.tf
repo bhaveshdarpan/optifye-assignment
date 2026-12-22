@@ -7,7 +7,7 @@ variable "aws_region" {
 variable "cluster_name" {
   description = "Name of the EKS cluster"
   type        = string
-  default     = "optifye-cluster"
+  default     = "video-inference"
 }
 
 variable "environment" {
@@ -73,5 +73,5 @@ variable "eks_version" {
 variable "github_repository" {
   description = "GitHub repository allowed to deploy, as owner/name"
   type        = string
-  default     = "bhaveshdarpan/optifye-assignment"
+  default     = "bhaveshdarpan/realtime-video-inference"
 }
