@@ -48,7 +48,8 @@ jobs:
 
   deploy:
     needs: [test-services, validate-terraform]
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    # Skipped until AWS is set up: Terraform outputs the role to put in AWS_DEPLOY_ROLE_ARN
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.AWS_DEPLOY_ROLE_ARN != ''
     runs-on: ubuntu-latest
     permissions:
       contents: read
