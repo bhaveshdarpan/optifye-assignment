@@ -2,7 +2,7 @@
 
 Related: [PRD](PRD.md) · [HLD](HLD.md)
 
-Sections 1 to 6 describe the design the code now implements. Section 7 lists the problems found and how each was fixed. Section 8 lists what was tested.
+Sections 1 to 6 describe the design the code implements. Section 7 covers the main problems found and how each was fixed. Section 8 lists what was tested.
 
 ## 1. Data contracts
 
@@ -124,73 +124,48 @@ After a peak, KEDA waits 2 minutes before removing pods.
 
 ```mermaid
 flowchart TD
-    PR[Pull request] --> L[Lint, unit tests, Terraform validate]
+    PR[Pull request] --> L[Unit tests, Terraform validate]
     M[Merge to main] --> L2[Same checks] --> B[Build 3 images, tag with commit SHA] --> E[Push to ECR]
     E --> R[Fill manifests from SSM settings] --> K[Install or upgrade KEDA] --> A[Apply manifests] --> W{Rollout healthy?}
     W -- Yes --> OK[Done]
     W -- No --> U[Roll back and fail]
 ```
 
-## 7. Issues found in the original code
+## 7. Problems found and fixed
 
-All are fixed in the code except **#19**, which needs you to revoke the key. The Fix column says how.
+An earlier version of this pipeline deployed but produced no output. These are the main problems found while reviewing and testing it. *Tested* means reproduced locally, and *Review* means found by reading the code.
 
-**Evidence:** *Tested* means reproduced locally. *Review* means found by reading the code and not run on AWS.
+### Nothing reached the output
 
-### Blockers
+| Problem | Evidence | Fix |
+|---|---|---|
+| The RTSP server rejected its config and exited, so no frame ever reached Kafka | Tested | FFmpeg loops the file into MediaMTX |
+| The publisher's health check used a tool missing from its image, so its pod would keep restarting | Review | Check files that the publisher updates |
+| A clean Terraform apply was expected to fail on EKS access settings, and no image repositories were created | Review | Newer EKS module, ECR added |
+| The pipeline could only update existing Deployments, not create them | Review | Render and apply the full manifests |
 
-| # | Issue | Where | Evidence | Fix |
-|---|---|---|---|---|
-| 1 | RTSP server exits with `invalid source`. `file://` is not supported and `loop` is not a command. **No frames ever reach Kafka, which matches "pods ran, no S3 output"** | `rtsp.tf` | Tested (v0.21.6) | MediaMTX, with FFmpeg looping the file |
-| 2 | Publisher health checks call `pgrep`, but its image does not install it (the consumer's does). The pod would never be ready and would keep restarting | `frame-publisher/Dockerfile` | Review | Check files the publisher updates |
-| 3 | Access entries need API authentication mode, which EKS module v19 never sets, so a clean `terraform apply` should fail | `eks.tf` | Review, module source checked | EKS module v20+ |
-| 4 | No ECR repositories are created, so a first image push fails | Terraform | Review | Add to Terraform |
-| 5 | CI only updates existing Deployments. It never applies manifests or installs KEDA | `deploy.yaml` | Review | Section 6 pipeline |
-| 6 | Both services force TLS to Kafka, so a plain local broker cannot work. `env.example` also blanks `KAFKA_BOOTSTRAP` lower down | services, `env.example` | Review | Make the protocol configurable |
+### Data lost without an error
 
-### Wrong results or lost data
+| Problem | Evidence | Fix |
+|---|---|---|
+| `kafka-python` 2.0.2 skipped records when a partition was paused and resumed: 759 of 6,000 delivered in a stress test | Tested | Version 2.3.3 delivers all 6,000 |
+| 25 frames in one message exceeded Kafka's limit of about 1 MB for detailed 720p video | Tested | One message per frame |
+| Failed batches were skipped, because offsets were committed automatically | Review | Commit only after the upload |
+| One bad frame shortened the inference response, but the status was still 200 | Tested | One result per frame, always |
 
-| # | Issue | Where | Evidence | Fix |
-|---|---|---|---|---|
-| 7 | 25 frames in one message exceed the roughly 1 MB broker limit for detailed 720p video, and the batch is dropped. The small default clip fits | `publisher.py` | Tested (Kafka 3.6.0 defaults) | One message per frame |
-| 8 | Processing errors are swallowed and offsets auto-commit, so failed batches are lost | `consumer.py` | Review | Commit after upload |
-| 9 | One undecodable frame gives 24 results with status 200. If it is the first, boxes from another frame would be drawn | `app.py`, `consumer.py` | Tested (API) | Section 1 contract |
-| 10 | An exception mid-batch drops all later frames but still returns 200 (2 of 25 results returned) | `app.py` | Tested | Return 500 |
-| 11 | Publisher HPA can start up to 3 publishers, each duplicating the stream | `publisher-deployment.yaml` | Review | Remove HPA |
-| 12 | Batch numbers restart at 0 with the publisher, so S3 names do not identify a batch | `publisher.py` | Review | Offset-based key |
+### Scaling that could not work
 
-### Autoscaling and performance
+| Problem | Evidence | Fix |
+|---|---|---|
+| The topic had one partition, and KEDA never scales past the partition count | Tested, KEDA source checked | 3 partitions |
+| The consumer sent one batch at a time, so extra pods would sit idle | Review | Up to 3 batches in parallel |
+| Reused HTTP connections would keep traffic on old pods | Review | New connection per batch |
+| A CPU autoscaler on the publisher would have duplicated the stream | Review | Exactly one publisher per stream |
+| Checksums in pure Python used up the consumer's CPU limit | Tested | Native `crc32c` package |
 
-| # | Issue | Where | Evidence | Fix |
-|---|---|---|---|---|
-| 13 | The topic gets 1 partition by default and KEDA caps pods at the partition count, so it **never scales past 1** | `msk.tf`, KEDA manifest | Tested default, KEDA source checked | 3 partitions |
-| 14 | The consumer sends one batch at a time, so extra pods would not help anyway | `consumer.py` | Review | 3 in parallel |
-| 15 | Kept-alive connections would keep traffic on old pods | `consumer.py` | Review | New connection per batch |
-| 16 | At 30 frames/s, demand is 1.2 batches/s against about 0.48 per pod, so lag grows without limit | publisher config | Tested speed, 1 core | Sample at 5 frames/s, faster model input |
-| 17 | KEDA maximum is 10 pods on at most 2 small nodes, with no cluster autoscaler | KEDA manifest, `variables.tf` | Review | Max 3 pods, 2 nodes |
-| 18 | Parallel requests share one model object | `app.py` | Review | One batch at a time |
+### Security
 
-### Found while testing the fixes
-
-| # | Issue | Where | Evidence | Fix |
-|---|---|---|---|---|
-| 29 | `kafka-python` 2.0.2 silently skips records when a partition is paused and resumed (759 of 6,000 delivered in a stress test) | service requirements | Tested | Version 2.3.3 (6,000 of 6,000) |
-| 30 | `kafka-python` computes checksums in pure Python, which used up the consumer's CPU limit | service requirements | Tested | Native `crc32c` package |
-
-### Security, cost and upkeep
-
-| # | Issue | Where | Fix |
-|---|---|---|---|
-| 19 | **Pexels API key committed in a public repo** | `script.py` | Removed from the file, but **still in git history. Revoke it** |
-| 20 | AWS account ID, broker and bucket names committed. The README says they are not | `*-final.yaml` | Removed from git (still in history) |
-| 21 | Kafka certificate checks are disabled | `consumer.py`, KEDA manifest | Verify certificates |
-| 22 | CI uses long-lived AWS keys | `deploy.yaml` | GitHub OIDC |
-| 23 | EKS 1.33 appears to be in extended support, at 6 times the control plane price | `eks.tf` | Newer version |
-| 24 | `terraform destroy` fails while the bucket has images, so costs could continue | `s3.tf` | Allow forced delete |
-| 25 | PyTorch and ONNX versions are not pinned. The export works today but logs a conversion error | inference `Dockerfile` | Pin versions |
-| 26 | `test.py` files are manual scripts. The consumer's prints success without using Kafka or S3 | `services/*/test.py` | Real unit tests |
-| 27 | The Kafka address in Terraform's summary will be blank, as only TLS is enabled | `msk.tf`, `outputs.tf` | Use the TLS output |
-| 28 | Docs were out of date: a CPU HPA that no longer exists, `kubectl apply` on a folder with unfilled placeholders, and an IAM email invite that AWS does not offer | `README.md`, `docs/` | Updated. Give reviewers an IAM or Identity Center user |
+Kafka certificates are now verified, CI signs in to AWS with short-lived credentials instead of stored keys, and configuration values are supplied at deploy time instead of being committed.
 
 ## 8. Test status
 
@@ -207,11 +182,11 @@ Tested locally with the real container images, Kafka 3.6.0, the RTSP server conf
 | Unit tests | ✅ 20 pass |
 | Manifests | ✅ Accepted by a Kubernetes 1.34 API server |
 | Terraform | ✅ `validate` passes. ❌ `plan` and `apply` not run |
-| Pods on a real cluster, IAM roles, MSK, the GitHub workflow | ❌ **Not tested. Needs the AWS account** |
+| GitHub workflow | ✅ Tests and Terraform validation pass. ❌ Deploy stage not run to completion |
+| Pods on a real cluster, IAM roles, MSK | ❌ **Not tested. Needs an AWS account** |
 
-### Still to do
+### Next steps
 
-1. Revoke the Pexels key (#19).
-2. Run `terraform apply`, set `AWS_DEPLOY_ROLE_ARN` in GitHub, then deploy from `main`.
-3. Re-measure batch time on t3.medium. If it is well above 2.2 s, lower the frame rate.
-4. Run `terraform destroy`, and check that nothing is left running.
+1. Deploy to AWS and repeat the failure and scaling checks on a real cluster.
+2. Measure batch time on t3.medium, and adjust the frame rate if it is well above 2.2 s.
+3. Balance batches across pods by load. Random balancing limits 3 pods to about 1.6 times the throughput of one.

@@ -6,12 +6,12 @@ KEDA reads the consumer group's lag from MSK and sets the number of inference po
 |---|---|---|
 | `lagThreshold` | 75 frames per pod | Normal running holds up to about 50 |
 | `minReplicaCount` / `maxReplicaCount` | 1 / 3 | The maximum must equal the topic's partition count |
-| `pollingInterval` | 15 s | Quick reaction for a demo |
+| `pollingInterval` | 15 s | Reacts quickly to bursts |
 | Scale-down wait | 120 s | Avoids adding and removing pods repeatedly |
 
 Do not add a CPU autoscaler to the same Deployment, as the two would conflict.
 
-## Demo
+## See it scale
 
 Raise the frame rate, then watch the pods:
 

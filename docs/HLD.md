@@ -2,7 +2,7 @@
 
 Related: [PRD](PRD.md) · [LLD](LLD.md)
 
-This describes the design the code now implements. It has not been deployed to AWS yet.
+This describes the design the code implements. This version has not been run on AWS.
 
 ## 1. Architecture
 
@@ -36,7 +36,7 @@ flowchart TB
 
 | Component | Responsibility |
 |---|---|
-| RTSP server | Loops the demo video as a live stream |
+| RTSP server | Loops a sample video, standing in for a camera |
 | Frame publisher | Samples frames, encodes them as JPEG, sends one Kafka message each |
 | MSK | Buffers frames and absorbs bursts. Its lag drives scaling |
 | Consumer | Builds batches of 25, calls inference, draws boxes, uploads, commits |
@@ -73,12 +73,12 @@ This was tested locally by killing the consumer, stopping S3 and restarting Kafk
 
 | Decision | Reason | Trade-off |
 |---|---|---|
-| Batch in the consumer | Small messages, and matches the brief | Consumer must hold and track partial batches |
+| Batch in the consumer | Keeps Kafka messages small, whatever the video resolution | Consumer must hold and track partial batches |
 | Whole blocks of 25 frames go to one partition | Each batch stays consecutive while partitions run in parallel | Batches may finish out of order |
 | One batch in flight per partition | Simple commits, and work for up to 3 inference pods | Parallelism is capped by the partition count |
-| Annotate in the consumer | The brief forbids it in the model container | Consumer needs OpenCV |
+| Annotate in the consumer | Keeps the model service stateless and focused on inference | Consumer needs OpenCV |
 | Exactly one publisher per stream | A second one would duplicate every frame | After a restart, a batch can span the gap in the stream |
-| HTTP/JSON for inference | Already works and is easy to demo | Base64 adds about a third to payload size |
+| HTTP/JSON for inference | Simple to test and debug | Base64 adds about a third to payload size |
 
 ## 4. Scaling
 
@@ -100,7 +100,7 @@ xychart-beta
 | Load | Demand | Pods needed |
 |---|---|---|
 | Normal, 5 frames/s | 0.2 batches/s | 1 |
-| Demo burst, 15 frames/s | 0.6 batches/s | 2 |
+| Burst, 15 frames/s | 0.6 batches/s | 2 |
 
 Extra pods add less than a full share because a Kubernetes Service picks pods at random, so two batches can land on the same one. **Re-measure on t3.medium**, which may be slower.
 
@@ -132,8 +132,8 @@ xychart-beta
     bar [10, 10, 6, 4, 2]
 ```
 
-This is about $0.32 per hour, so ₹1000 lasts **roughly 34 hours** at ₹90 per dollar.
+This is about **$0.32 per hour**.
 
 - Only the EKS price was checked against AWS sources. The rest are estimates, so confirm them in the AWS Pricing Calculator.
-- **Use an EKS version in standard support.** Extended support costs $0.60 per hour instead of $0.10, which cuts the budget to about 13 hours. The repo now uses 1.35 instead of 1.33, which appears to be in extended support. Check the [EKS version calendar](https://docs.aws.amazon.com/eks/latest/userguide/kubernetes-versions.html).
-- Create the stack shortly before the demo, set a billing alarm at ₹800, and destroy it straight after.
+- **Use an EKS version in standard support.** Extended support costs $0.60 per hour instead of $0.10, which would more than double the total. Check the [EKS version calendar](https://docs.aws.amazon.com/eks/latest/userguide/kubernetes-versions.html).
+- For short-lived use, set a billing alarm and destroy the stack when finished.
