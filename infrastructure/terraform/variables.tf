@@ -43,13 +43,13 @@ variable "eks_node_instance_type" {
 variable "eks_desired_capacity" {
   description = "Desired number of EKS worker nodes"
   type        = number
-  default     = 1
+  default     = 2
 }
 
 variable "eks_min_capacity" {
   description = "Minimum number of EKS worker nodes"
   type        = number
-  default     = 1
+  default     = 2
 }
 
 variable "eks_max_capacity" {
@@ -64,8 +64,14 @@ variable "rtsp_instance_type" {
   default     = "t3.micro"
 }
 
-variable "ci_principal_arn" {
-  description = "IAM user or role ARN used by CI. Leave empty if CI uses the same identity as Terraform"
+variable "eks_version" {
+  description = "Kubernetes version. Use one in EKS standard support: extended support costs 6 times more"
   type        = string
-  default     = ""
+  default     = "1.35"
+}
+
+variable "github_repository" {
+  description = "GitHub repository allowed to deploy, as owner/name"
+  type        = string
+  default     = "bhaveshdarpan/optifye-assignment"
 }

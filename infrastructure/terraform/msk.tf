@@ -4,14 +4,6 @@ resource "aws_security_group" "msk" {
   vpc_id      = module.vpc.vpc_id
 
   ingress {
-    from_port   = 9092
-    to_port     = 9092
-    protocol    = "tcp"
-    cidr_blocks = [module.vpc.vpc_cidr_block]
-    description = "Kafka plaintext"
-  }
-
-  ingress {
     from_port   = 9094
     to_port     = 9094
     protocol    = "tcp"
@@ -45,13 +37,18 @@ resource "aws_cloudwatch_log_group" "msk" {
   }
 }
 
+# num.partitions caps how far KEDA can scale inference. Keep it equal to maxReplicaCount.
+# The size limit (1 GB per partition) stops frames from filling the 10 GB broker disks.
 resource "aws_msk_configuration" "this" {
   name              = "${var.cluster_name}-config"
   kafka_versions    = ["3.6.0"]
   server_properties = <<PROPERTIES
 auto.create.topics.enable=true
 delete.topic.enable=true
+num.partitions=3
 log.retention.hours=24
+log.retention.bytes=1073741824
+log.segment.bytes=134217728
 PROPERTIES
 
   description = "Configuration for ${var.cluster_name} MSK cluster"
@@ -100,11 +97,6 @@ resource "aws_msk_cluster" "main" {
   tags = {
     Name = "${var.cluster_name}-kafka"
   }
-}
-
-output "kafka_bootstrap_brokers" {
-  description = "Kafka bootstrap brokers (plaintext)"
-  value       = aws_msk_cluster.main.bootstrap_brokers
 }
 
 output "kafka_bootstrap_brokers_tls" {

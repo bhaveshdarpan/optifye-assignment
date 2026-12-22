@@ -3,7 +3,7 @@ module "eks" {
   version = "~> 20.31"
 
   cluster_name    = var.cluster_name
-  cluster_version = "1.33"
+  cluster_version = var.eks_version
 
   vpc_id                         = module.vpc.vpc_id
   subnet_ids                     = module.vpc.private_subnets
@@ -13,10 +13,9 @@ module "eks" {
   authentication_mode                      = "API_AND_CONFIG_MAP"
   enable_cluster_creator_admin_permissions = true
 
-  # Only needed when CI deploys with a different IAM identity than Terraform.
-  access_entries = var.ci_principal_arn == "" ? {} : {
-    ci = {
-      principal_arn = var.ci_principal_arn
+  access_entries = {
+    github_deploy = {
+      principal_arn = aws_iam_role.github_deploy.arn
       policy_associations = {
         admin = {
           policy_arn   = "arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy"
@@ -80,30 +79,6 @@ resource "aws_security_group" "eks_nodes" {
     protocol    = "tcp"
     self        = true
     description = "Allow node to node communication"
-  }
-
-  ingress {
-    from_port       = 9092
-    to_port         = 9092
-    protocol        = "tcp"
-    security_groups = [aws_security_group.msk.id]
-    description     = "Allow Kafka access"
-  }
-
-  ingress {
-    from_port       = 9094
-    to_port         = 9094
-    protocol        = "tcp"
-    security_groups = [aws_security_group.msk.id]
-    description     = "Allow Kafka TLS access"
-  }
-
-  ingress {
-    from_port   = 8554
-    to_port     = 8554
-    protocol    = "tcp"
-    cidr_blocks = [module.vpc.vpc_cidr_block]
-    description = "Allow RTSP traffic from VPC"
   }
 
   egress {
@@ -171,7 +146,7 @@ resource "aws_iam_policy" "s3_access" {
 
 output "eks_cluster_id" {
   description = "EKS cluster ID"
-  value       = module.eks.cluster_id
+  value       = module.eks.cluster_name
 }
 
 output "eks_cluster_endpoint" {

@@ -2,11 +2,11 @@
 
 Related: [PRD](PRD.md) · [HLD](HLD.md)
 
-Sections 1 to 6 describe the **target design**. Section 7 lists what is wrong today, and section 8 gives the fix order.
+Sections 1 to 6 describe the design the code now implements. Section 7 lists the problems found and how each was fixed. Section 8 lists what was tested.
 
 ## 1. Data contracts
 
-**Kafka topic:** `video-frames-<stream_id>`, 3 partitions, replication 2, 24-hour retention.
+**Kafka topic:** `video-frames-<stream_id>`, 3 partitions, replication 2. Kept for 24 hours or 1 GB per partition, whichever comes first.
 
 | Part | Content |
 |---|---|
@@ -45,6 +45,7 @@ flowchart TD
 ```
 
 - Always read at stream speed and discard surplus frames. Sleeping between reads makes the stream fall behind.
+- Each block of 25 frames stays on one partition. Block numbering restarts with the publisher, so a batch may then span the gap.
 - If Kafka is unavailable and the send buffer fills, drop the frame and count it.
 - Run one replica with the `Recreate` strategy and no HPA.
 
@@ -73,20 +74,24 @@ stateDiagram-v2
 
 | Error | Action |
 |---|---|
-| Timeout, connection error, 5xx, S3 error | Up to 3 attempts with backoff |
-| 4xx, or first frame cannot be decoded | Log, count, skip the batch |
+| Timeout, connection error, 5xx, S3 error | Up to 5 attempts with backoff |
+| Other 4xx, or no frame can be decoded | Log and skip the batch |
+
+The annotated image uses the first frame that can be decoded.
 
 ## 4. Inference service
 
 - YOLOv8n is exported to ONNX at image build, with **all dependency versions pinned**.
 - Each pod handles one batch at a time. The shared model object is not safe for parallel calls.
-- The container uses a CPU-only PyTorch build, or just ONNX Runtime, to keep the image small.
+- PyTorch is used only in the build stage. The final image has ONNX Runtime alone.
+- Frames are padded only to a multiple of 32, not to a full square, which almost halves the time for widescreen video.
+- ONNX Runtime uses one thread, to match the CPU limit.
 
 ## 5. Kubernetes and autoscaling
 
 | Workload | Replicas | CPU request / limit | Memory request / limit | Health check |
 |---|---|---|---|---|
-| Publisher | 1 | 250m / 500m | 512Mi / 1Gi | Recent frame sent |
+| Publisher | 1 | 250m / 1000m | 512Mi / 1Gi | Recent frame sent |
 | Consumer | 1 | 250m / 500m | 512Mi / 1Gi | Recent successful poll |
 | Inference | 1 to 3 (KEDA) | 700m / 1000m | 1Gi / 2Gi | `GET /health` |
 
@@ -101,6 +106,8 @@ flowchart LR
     C["Over 150"] --> P3[3 pods]
 ```
 
+After a peak, KEDA waits 2 minutes before removing pods.
+
 **Partitions, consumer parallelism and maximum pods must all stay at 3.** KEDA will not scale past the partition count, and extra pods sit idle if the consumer sends fewer batches at once.
 
 ## 6. Infrastructure and CI/CD
@@ -111,19 +118,22 @@ flowchart LR
 | MSK | Set `num.partitions=3`, TLS only |
 | RTSP server | Pinned MediaMTX image that includes FFmpeg, which loops the file into the server |
 | ECR | Three repositories created by Terraform |
-| State | Remote state in S3, so CI can read outputs |
+| Settings for CI | Terraform writes them to an SSM parameter, which the pipeline reads |
+| CI sign-in | GitHub OIDC role, usable only from `main` |
 | Teardown | S3 and ECR set to delete even when not empty |
 
 ```mermaid
 flowchart TD
     PR[Pull request] --> L[Lint, unit tests, Terraform validate]
     M[Merge to main] --> L2[Same checks] --> B[Build 3 images, tag with commit SHA] --> E[Push to ECR]
-    E --> R[Fill manifests from Terraform outputs] --> K[Install or upgrade KEDA] --> A[Apply manifests] --> W{Rollout healthy?}
+    E --> R[Fill manifests from SSM settings] --> K[Install or upgrade KEDA] --> A[Apply manifests] --> W{Rollout healthy?}
     W -- Yes --> OK[Done]
     W -- No --> U[Roll back and fail]
 ```
 
-## 7. Issues found in the current code
+## 7. Issues found in the original code
+
+All are fixed in the code except **#19**, which needs you to revoke the key. The Fix column says how.
 
 **Evidence:** *Tested* means reproduced locally. *Review* means found by reading the code and not run on AWS.
 
@@ -131,8 +141,8 @@ flowchart TD
 
 | # | Issue | Where | Evidence | Fix |
 |---|---|---|---|---|
-| 1 | RTSP server exits with `invalid source`. `file://` is not supported and `loop` is not a command. **No frames ever reach Kafka, which matches "pods ran, no S3 output"** | `rtsp.tf` | Tested (v0.21.6) | Section 6, RTSP server |
-| 2 | Publisher health checks call `pgrep`, but its image does not install it (the consumer's does). The pod would never be ready and would keep restarting | `frame-publisher/Dockerfile` | Review | Section 5 health check |
+| 1 | RTSP server exits with `invalid source`. `file://` is not supported and `loop` is not a command. **No frames ever reach Kafka, which matches "pods ran, no S3 output"** | `rtsp.tf` | Tested (v0.21.6) | MediaMTX, with FFmpeg looping the file |
+| 2 | Publisher health checks call `pgrep`, but its image does not install it (the consumer's does). The pod would never be ready and would keep restarting | `frame-publisher/Dockerfile` | Review | Check files the publisher updates |
 | 3 | Access entries need API authentication mode, which EKS module v19 never sets, so a clean `terraform apply` should fail | `eks.tf` | Review, module source checked | EKS module v20+ |
 | 4 | No ECR repositories are created, so a first image push fails | Terraform | Review | Add to Terraform |
 | 5 | CI only updates existing Deployments. It never applies manifests or installs KEDA | `deploy.yaml` | Review | Section 6 pipeline |
@@ -156,16 +166,23 @@ flowchart TD
 | 13 | The topic gets 1 partition by default and KEDA caps pods at the partition count, so it **never scales past 1** | `msk.tf`, KEDA manifest | Tested default, KEDA source checked | 3 partitions |
 | 14 | The consumer sends one batch at a time, so extra pods would not help anyway | `consumer.py` | Review | 3 in parallel |
 | 15 | Kept-alive connections would keep traffic on old pods | `consumer.py` | Review | New connection per batch |
-| 16 | At 30 frames/s, demand is 1.2 batches/s against about 0.48 per pod, so lag grows without limit | publisher config | Tested speed, 1 core | Sample at 5 frames/s |
+| 16 | At 30 frames/s, demand is 1.2 batches/s against about 0.48 per pod, so lag grows without limit | publisher config | Tested speed, 1 core | Sample at 5 frames/s, faster model input |
 | 17 | KEDA maximum is 10 pods on at most 2 small nodes, with no cluster autoscaler | KEDA manifest, `variables.tf` | Review | Max 3 pods, 2 nodes |
 | 18 | Parallel requests share one model object | `app.py` | Review | One batch at a time |
+
+### Found while testing the fixes
+
+| # | Issue | Where | Evidence | Fix |
+|---|---|---|---|---|
+| 29 | `kafka-python` 2.0.2 silently skips records when a partition is paused and resumed (759 of 6,000 delivered in a stress test) | service requirements | Tested | Version 2.3.3 (6,000 of 6,000) |
+| 30 | `kafka-python` computes checksums in pure Python, which used up the consumer's CPU limit | service requirements | Tested | Native `crc32c` package |
 
 ### Security, cost and upkeep
 
 | # | Issue | Where | Fix |
 |---|---|---|---|
-| 19 | **Pexels API key committed in a public repo** | `script.py` | Revoke it now. Deleting the line leaves it in git history |
-| 20 | AWS account ID, broker and bucket names committed. The README says they are not | `*-final.yaml` | Remove from git |
+| 19 | **Pexels API key committed in a public repo** | `script.py` | Removed from the file, but **still in git history. Revoke it** |
+| 20 | AWS account ID, broker and bucket names committed. The README says they are not | `*-final.yaml` | Removed from git (still in history) |
 | 21 | Kafka certificate checks are disabled | `consumer.py`, KEDA manifest | Verify certificates |
 | 22 | CI uses long-lived AWS keys | `deploy.yaml` | GitHub OIDC |
 | 23 | EKS 1.33 appears to be in extended support, at 6 times the control plane price | `eks.tf` | Newer version |
@@ -173,19 +190,28 @@ flowchart TD
 | 25 | PyTorch and ONNX versions are not pinned. The export works today but logs a conversion error | inference `Dockerfile` | Pin versions |
 | 26 | `test.py` files are manual scripts. The consumer's prints success without using Kafka or S3 | `services/*/test.py` | Real unit tests |
 | 27 | The Kafka address in Terraform's summary will be blank, as only TLS is enabled | `msk.tf`, `outputs.tf` | Use the TLS output |
-| 28 | Docs are out of date: a CPU HPA that no longer exists, `kubectl apply` on a folder with unfilled placeholders, and an IAM email invite that AWS does not offer | `README.md`, `docs/` | Update. Give reviewers an IAM or Identity Center user |
+| 28 | Docs were out of date: a CPU HPA that no longer exists, `kubectl apply` on a folder with unfilled placeholders, and an IAM email invite that AWS does not offer | `README.md`, `docs/` | Updated. Give reviewers an IAM or Identity Center user |
 
-## 8. Fix order and checks
+## 8. Test status
 
-```mermaid
-flowchart LR
-    A["1. Security<br/>#19, #20"] --> B["2. Get frames flowing<br/>#1 to #4, #6"] --> C["3. Correct batching<br/>#7 to #12"] --> D["4. Scaling<br/>#13 to #18"] --> E["5. CI/CD and upkeep<br/>#5, #21 to #28"]
-```
+Tested locally with the real container images, Kafka 3.6.0, the RTSP server config from `rtsp.tf`, and a simple stand-in for S3.
 
-| Check | Pass when |
+| Check | Result |
 |---|---|
-| Local run, plain Kafka and a sample video | Annotated images are produced |
-| Kill the consumer mid-batch | The batch is reprocessed, with no gap or duplicate |
-| Send a corrupt frame | 25 results returned, with that frame marked as an error |
-| Raise to 20 frames/s | Inference scales up, and lag falls |
-| Deploy to an empty account, then destroy | Works from the repo alone, and nothing is left running |
+| Full path from RTSP to annotated image | ✅ Boxes match the original YOLOv8n model |
+| Consumer killed, S3 down, Kafka restarted | ✅ Every full batch processed, with no gap. One was redone, onto the same S3 key |
+| Inference down, RTSP stream lost | ✅ Recovered without a restart |
+| Corrupt frame | ✅ 25 results returned, and the batch completed |
+| TLS to Kafka | ✅ Works with a trusted certificate, refuses an untrusted one |
+| Scaling decision, using KEDA's own Kafka scaler code | ✅ 1 pod at 5 frames/s, 2 then 3 at 15 frames/s. Lag fell once pods were added |
+| Unit tests | ✅ 20 pass |
+| Manifests | ✅ Accepted by a Kubernetes 1.34 API server |
+| Terraform | ✅ `validate` passes. ❌ `plan` and `apply` not run |
+| Pods on a real cluster, IAM roles, MSK, the GitHub workflow | ❌ **Not tested. Needs the AWS account** |
+
+### Still to do
+
+1. Revoke the Pexels key (#19).
+2. Run `terraform apply`, set `AWS_DEPLOY_ROLE_ARN` in GitHub, then deploy from `main`.
+3. Re-measure batch time on t3.medium. If it is well above 2.2 s, lower the frame rate.
+4. Run `terraform destroy`, and check that nothing is left running.

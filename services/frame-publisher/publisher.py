@@ -1,154 +1,168 @@
-import cv2
-import base64
-import json
-import time
-from kafka import KafkaProducer
-import os
+"""Reads an RTSP stream and publishes one Kafka message per sampled frame."""
 import logging
+import os
 import signal
-import sys
+import threading
+import time
 
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
+import cv2
+from kafka import KafkaProducer
+from kafka.errors import KafkaError
 
-RTSP_URL = os.getenv('RTSP_URL', 'rtsp://localhost:8554/media')
-KAFKA_BOOTSTRAP = os.getenv('KAFKA_BOOTSTRAP', '')
-KAFKA_TOPIC = os.getenv('KAFKA_TOPIC', 'video-frames')
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+logging.getLogger("kafka").setLevel(logging.WARNING)
+logger = logging.getLogger("publisher")
+
+RTSP_URL = os.getenv("RTSP_URL", "rtsp://localhost:8554/media")
+KAFKA_BOOTSTRAP = os.getenv("KAFKA_BOOTSTRAP", "").strip()
+KAFKA_TOPIC = os.getenv("KAFKA_TOPIC", "video-frames-demo")
 # SSL for MSK, PLAINTEXT for a local broker
-KAFKA_SECURITY_PROTOCOL = os.getenv('KAFKA_SECURITY_PROTOCOL', 'SSL')
-BATCH_SIZE = int(os.getenv('BATCH_SIZE', '25'))
-FPS = int(os.getenv('FPS', '30'))
-
-if not (KAFKA_BOOTSTRAP or '').strip():
-    raise RuntimeError("Missing required environment variable: KAFKA_BOOTSTRAP")
-
-os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp|stimeout;5000000|timeout;5000000"
+KAFKA_SECURITY_PROTOCOL = os.getenv("KAFKA_SECURITY_PROTOCOL", "SSL")
+STREAM_ID = os.getenv("STREAM_ID", "demo")
+BATCH_SIZE = int(os.getenv("BATCH_SIZE", "25"))
+FPS = float(os.getenv("FPS", "5"))
+JPEG_QUALITY = 85
 
 # Checked by the Kubernetes probes
-ALIVE_FILE = '/tmp/alive'
-LAST_SENT_FILE = '/tmp/last_sent'
+ALIVE_FILE = "/tmp/alive"
+LAST_SENT_FILE = "/tmp/last_sent"
+
+# Must be set before OpenCV opens the stream
+os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
+
 
 def touch(path):
-    with open(path, 'w'):
+    with open(path, "w"):
         pass
 
+
+def partition_index(frame_seq, partition_count, batch_size=BATCH_SIZE):
+    """Keep each block of batch_size frames together, rotating blocks over the partitions."""
+    return (frame_seq // batch_size) % partition_count
+
+
+class FrameSampler:
+    """Selects frames at the target rate from a stream that is read at full speed."""
+
+    def __init__(self, fps):
+        self.interval = 1.0 / fps
+        self.next_due = None
+
+    def is_due(self, now):
+        if self.next_due is None or now - self.next_due > 1.0:
+            self.next_due = now  # first frame, or the stream stalled: do not send a catch-up burst
+        if now < self.next_due:
+            return False
+        self.next_due += self.interval
+        return True
+
+
 class FramePublisher:
-    def __init__(self):
-        ssl_options = {}
-        if KAFKA_SECURITY_PROTOCOL == 'SSL':
-            ssl_options = {
-                'ssl_check_hostname': False,
-                'ssl_cafile': '/etc/ssl/certs/ca-certificates.crt',
-            }
-        self.producer = KafkaProducer(
-            bootstrap_servers=KAFKA_BOOTSTRAP.split(','),
-            value_serializer=lambda v: json.dumps(v).encode('utf-8'),
-            max_request_size=15728640,
-            compression_type='gzip',
-            linger_ms=10,
-            security_protocol=KAFKA_SECURITY_PROTOCOL,
-            **ssl_options
-        )
-        logger.info(f"Kafka Producer initialized: {KAFKA_BOOTSTRAP}")
-    
-    def connect_stream(self):
-        """Connect to RTSP stream with improved error handling."""
-        while True:
+    def __init__(self, producer, stop):
+        self.producer = producer
+        self.stop = stop
+        self.frame_seq = 0
+        self.sent = 0
+        self.dropped = 0
+
+    def connect(self):
+        """Open the stream, retrying with backoff. Returns None when stopping."""
+        delay = 1
+        while not self.stop.is_set():
             touch(ALIVE_FILE)
-            # Strip extra params if they were accidentally passed in env var
-            clean_url = RTSP_URL.split('?')[0]
-            logger.info(f"Attempting to connect to: {clean_url}")
-            
-            cap = cv2.VideoCapture(clean_url, cv2.CAP_FFMPEG)
-            
-            # These are critical for avoiding the 'hanging' you saw in logs
-            cap.set(cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 5000) 
-            cap.set(cv2.CAP_PROP_READ_TIMEOUT_MSEC, 5000)
-            
+            logger.info("Connecting to %s", RTSP_URL)
+            cap = cv2.VideoCapture(
+                RTSP_URL,
+                cv2.CAP_FFMPEG,
+                [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 5000, cv2.CAP_PROP_READ_TIMEOUT_MSEC, 5000],
+            )
             if cap.isOpened():
-                # Check if we can actually grab a single frame before confirming
-                ret, _ = cap.read()
-                if ret:
-                    logger.info("Stream opened and frame successfully read.")
-                    return cap
-            
-            logger.warning(f"Connection to {clean_url} failed. Retrying in 5s...")
+                logger.info("Stream opened")
+                return cap
             cap.release()
-            time.sleep(5)
-    
-    def encode_frame(self, frame):
-        """Encode frame to base64 JPEG"""
-        encode_param = [int(cv2.IMWRITE_JPEG_QUALITY), 85]
-        _, buffer = cv2.imencode('.jpg', frame, encode_param)
-        return base64.b64encode(buffer).decode('utf-8')
-    
+            logger.warning("Stream unavailable, retrying in %ss", delay)
+            self.stop.wait(delay)
+            delay = min(delay * 2, 30)
+        return None
+
+    def _on_sent(self, _metadata):
+        self.sent += 1
+        touch(LAST_SENT_FILE)
+        if self.sent % 100 == 0:
+            logger.info("Sent %d frames, dropped %d", self.sent, self.dropped)
+
+    def _on_error(self, error):
+        self.dropped += 1
+        logger.error("Frame dropped: %r", error)
+
+    def publish(self, frame, captured_at):
+        ok, jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
+        if not ok:
+            self._on_error("JPEG encoding failed")
+            return
+        try:
+            partitions = sorted(self.producer.partitions_for(KAFKA_TOPIC))
+            self.producer.send(
+                KAFKA_TOPIC,
+                value=jpeg.tobytes(),
+                headers=[
+                    ("stream_id", STREAM_ID.encode()),
+                    ("frame_seq", str(self.frame_seq).encode()),
+                    ("captured_at", str(int(captured_at * 1000)).encode()),
+                ],
+                partition=partitions[partition_index(self.frame_seq, len(partitions))],
+            ).add_callback(self._on_sent).add_errback(self._on_error)
+        except KafkaError as error:
+            # Kafka unreachable or send buffer full. This is live video, so drop the frame.
+            self._on_error(error)
+            return
+        self.frame_seq += 1
+
     def run(self):
-        cap = self.connect_stream()
-        frame_batch = []
-        frame_count = 0
-        batch_id = 0
-        
-        frame_time = 1.0 / FPS
-        
-        logger.info("Starting frame publishing...")
-        
-        while True:
-            start_time = time.time()
+        sampler = FrameSampler(FPS)
+        cap = self.connect()
+        while cap is not None and not self.stop.is_set():
             touch(ALIVE_FILE)
-            
-            ret, frame = cap.read()
-            
-            if not ret:
-                logger.warning("Stream ended or error, reconnecting...")
+            ok, frame = cap.read()
+            if not ok:
+                logger.warning("Stream lost, reconnecting")
                 cap.release()
-                time.sleep(5)
-                cap = self.connect_stream()
+                self.stop.wait(1)
+                cap = self.connect()
                 continue
-            
-            frame_b64 = self.encode_frame(frame)
-            frame_batch.append({
-                "width": frame.shape[1],
-                "height": frame.shape[0],
-                "encoding": "jpeg",
-                "frame_id": frame_count,
-                "timestamp": time.time(),
-                "data": frame_b64
-            })
-            
-            frame_count += 1
-            
-            if len(frame_batch) >= BATCH_SIZE:
-                message = {
-                    "batch_id": batch_id,
-                    "frame_count": len(frame_batch),
-                    "frames": frame_batch
-                }
-                
-                try:
-                    key = str(batch_id).encode()
-                    future = self.producer.send(KAFKA_TOPIC, key=key, value=message)
-                    future.get(timeout=10)
-                    logger.info(f"Sent batch {batch_id} ({len(frame_batch)} frames)")
-                    touch(LAST_SENT_FILE)
-                    batch_id += 1
-                except Exception as e:
-                    logger.error(f"Failed to send batch: {e}")
-                
-                frame_batch = []
-            
-            elapsed = time.time() - start_time
-            sleep_time = max(0, frame_time - elapsed)
-            time.sleep(sleep_time)
-    
-def shutdown(sig, frame):
-    logger.info("Shutting down producer...")
-    if publisher:
-        publisher.producer.flush()
-    sys.exit(0)
+            if sampler.is_due(time.monotonic()):
+                self.publish(frame, time.time())
+        if cap is not None:
+            cap.release()
 
-signal.signal(signal.SIGTERM, shutdown)
-signal.signal(signal.SIGINT, shutdown)
 
-if __name__ == '__main__':
-    publisher = FramePublisher()
-    publisher.run()
+def create_producer():
+    return KafkaProducer(
+        bootstrap_servers=KAFKA_BOOTSTRAP.split(","),
+        security_protocol=KAFKA_SECURITY_PROTOCOL,
+        acks="all",
+        retries=5,
+        max_in_flight_requests_per_connection=1,  # keeps frames in order when a send is retried
+        linger_ms=10,
+        max_block_ms=2000,
+    )
+
+
+def main():
+    if not KAFKA_BOOTSTRAP:
+        raise SystemExit("Missing required environment variable: KAFKA_BOOTSTRAP")
+    stop = threading.Event()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: stop.set())
+
+    producer = create_producer()
+    publisher = FramePublisher(producer, stop)
+    try:
+        publisher.run()
+    finally:
+        producer.close(timeout=10)
+        logger.info("Stopped. Sent %d frames, dropped %d", publisher.sent, publisher.dropped)
+
+
+if __name__ == "__main__":
+    main()

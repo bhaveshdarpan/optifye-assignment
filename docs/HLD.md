@@ -2,7 +2,7 @@
 
 Related: [PRD](PRD.md) · [LLD](LLD.md)
 
-This describes the **corrected target design**, not the code as it stands today.
+This describes the design the code now implements. It has not been deployed to AWS yet.
 
 ## 1. Architecture
 
@@ -67,6 +67,8 @@ sequenceDiagram
 
 Offsets are committed **only after the S3 upload**. After a crash the batch is processed again and overwrites the same S3 object, so nothing is lost or duplicated.
 
+This was tested locally by killing the consumer, stopping S3 and restarting Kafka.
+
 ## 3. Key decisions
 
 | Decision | Reason | Trade-off |
@@ -75,7 +77,7 @@ Offsets are committed **only after the S3 upload**. After a crash the batch is p
 | Whole blocks of 25 frames go to one partition | Each batch stays consecutive while partitions run in parallel | Batches may finish out of order |
 | One batch in flight per partition | Simple commits, and work for up to 3 inference pods | Parallelism is capped by the partition count |
 | Annotate in the consumer | The brief forbids it in the model container | Consumer needs OpenCV |
-| Exactly one publisher per stream | A second one would duplicate every frame | Short gap in the stream if it restarts |
+| Exactly one publisher per stream | A second one would duplicate every frame | After a restart, a batch can span the gap in the stream |
 | HTTP/JSON for inference | Already works and is easy to demo | Base64 adds about a third to payload size |
 
 ## 4. Scaling
@@ -85,22 +87,22 @@ flowchart LR
     A[Frame rate rises] --> B[Lag grows] --> C[KEDA adds inference pods] --> D[Consumer sends up to 3 batches at once] --> E[Lag falls] --> F[KEDA removes pods]
 ```
 
-Inference is the bottleneck: one 25-frame request took about 2.1 s on one CPU core in a local test, or about 0.48 batches per second per pod.
+Inference is the bottleneck: one batch of 25 widescreen frames takes about 2.2 s on one CPU core. Measured in a local test with one core per pod:
 
 ```mermaid
 xychart-beta
-    title "Estimated capacity (batches per second)"
+    title "Measured capacity (batches per second)"
     x-axis ["1 pod", "2 pods", "3 pods"]
-    y-axis "Batches per second" 0 --> 1.6
-    bar [0.48, 0.95, 1.43]
+    y-axis "Batches per second" 0 --> 1
+    bar [0.47, 0.68, 0.75]
 ```
 
 | Load | Demand | Pods needed |
 |---|---|---|
 | Normal, 5 frames/s | 0.2 batches/s | 1 |
-| Demo burst, 20 frames/s | 0.8 batches/s | 2 |
+| Demo burst, 15 frames/s | 0.6 batches/s | 2 |
 
-These figures assume a full core per pod. **Re-measure on t3.medium**, which may be slower.
+Extra pods add less than a full share because a Kubernetes Service picks pods at random, so two batches can land on the same one. **Re-measure on t3.medium**, which may be slower.
 
 ## 5. Deployment
 
@@ -133,5 +135,5 @@ xychart-beta
 This is about $0.32 per hour, so ₹1000 lasts **roughly 34 hours** at ₹90 per dollar.
 
 - Only the EKS price was checked against AWS sources. The rest are estimates, so confirm them in the AWS Pricing Calculator.
-- **Use an EKS version in standard support.** Extended support costs $0.60 per hour instead of $0.10, which cuts the budget to about 13 hours. The 1.33 in the repo appears to be in extended support now. Check the [EKS version calendar](https://docs.aws.amazon.com/eks/latest/userguide/kubernetes-versions.html).
+- **Use an EKS version in standard support.** Extended support costs $0.60 per hour instead of $0.10, which cuts the budget to about 13 hours. The repo now uses 1.35 instead of 1.33, which appears to be in extended support. Check the [EKS version calendar](https://docs.aws.amazon.com/eks/latest/userguide/kubernetes-versions.html).
 - Create the stack shortly before the demo, set a billing alarm at ₹800, and destroy it straight after.

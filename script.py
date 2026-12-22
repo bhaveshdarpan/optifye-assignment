@@ -1,22 +1,19 @@
-import requests
+"""Download sample videos from Pexels. Needs a free API key in PEXELS_API_KEY."""
 import os
 
-API_KEY = "Q9JWrl1YeTCBRhnZcJfnTpr513U7ZWMf8pUPBud6jYzFAdOThycDfpBJ"
-headers = {
-    "Authorization": API_KEY
-}
+import requests
 
-query = "city"
-url = f"https://api.pexels.com/videos/search?query={query}&per_page=10"
+headers = {"Authorization": os.environ["PEXELS_API_KEY"]}
+url = "https://api.pexels.com/videos/search?query=city&per_page=10"
 
-resp = requests.get(url, headers=headers).json()
+response = requests.get(url, headers=headers, timeout=30)
+response.raise_for_status()
 
 os.makedirs("videos", exist_ok=True)
-
-for i, video in enumerate(resp["videos"]):
-    video_url = video["video_files"][0]["link"]
-    data = requests.get(video_url).content
+for i, video in enumerate(response.json()["videos"]):
+    download = requests.get(video["video_files"][0]["link"], timeout=120)
+    download.raise_for_status()
     with open(f"videos/video_{i}.mp4", "wb") as f:
-        f.write(data)
+        f.write(download.content)
 
 print("Downloaded videos")

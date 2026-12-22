@@ -51,7 +51,8 @@ videos/
 # Kubernetes
 kubeconfig
 kubeconfig.json
-# Rendered manifests (use scripts/deploy-k8s.ps1 to generate from templates)
+# Rendered manifests (scripts/render_manifests.py)
+rendered/
 *-final.yaml
 
 # AWS

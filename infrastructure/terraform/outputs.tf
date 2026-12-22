@@ -35,7 +35,7 @@ output "deployment_summary" {
   Cluster: ${var.cluster_name}
   
   KAFKA (MSK):
-  - Bootstrap Servers: ${aws_msk_cluster.main.bootstrap_brokers}
+  - Bootstrap Servers: ${aws_msk_cluster.main.bootstrap_brokers_tls}
   
   KUBERNETES (EKS):
   - Cluster Name: ${module.eks.cluster_name}
@@ -50,12 +50,8 @@ output "deployment_summary" {
   - Consumer Service Role ARN: ${module.s3_irsa_role.iam_role_arn}
   
   NEXT STEPS:
-  1. Configure kubectl: aws eks update-kubeconfig --region ${var.aws_region} --name ${module.eks.cluster_name}
-  2. Update Kubernetes manifests with:
-     - KAFKA_BOOTSTRAP: ${aws_msk_cluster.main.bootstrap_brokers}
-     - S3_BUCKET: ${aws_s3_bucket.inference_results.id}
-     - IAM_ROLE_ARN: ${module.s3_irsa_role.iam_role_arn}
-  3. Deploy applications to EKS
+  1. Set the GitHub repository variable AWS_DEPLOY_ROLE_ARN to: ${aws_iam_role.github_deploy.arn}
+  2. Push to main, or run the "Build and Deploy to EKS" workflow
   
   ================================
   EOT

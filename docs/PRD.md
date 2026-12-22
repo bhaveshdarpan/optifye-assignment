@@ -1,6 +1,6 @@
 # PRD: Video Ingestion and Inference Pipeline
 
-Related: [HLD](HLD.md) · [LLD and issue list](LLD.md)
+Related: [HLD](HLD.md) · [LLD](LLD.md)
 
 ## 1. Problem and goal
 
@@ -46,16 +46,13 @@ flowchart LR
 
 ## 4. Current status
 
-The design covers every technical requirement, but the code does not yet work from a clean start. Details are in the [LLD issue list](LLD.md#7-issues-found-in-the-current-code).
+The code now covers every technical requirement and passes local tests. It has **not been deployed to AWS yet**. See the [test status](LLD.md#8-test-status) and the [issues that were fixed](LLD.md#7-issues-found-in-the-original-code).
 
-| Requirement | Status | Why |
-|---|---|---|
-| R1 | ❌ Broken | The RTSP server rejects its config and exits |
-| R2 | ⚠️ Partial | Publisher exists, but receives no frames and its probes likely fail |
-| R3 | ⚠️ Partial | Batched in the publisher, so large batches exceed the Kafka message limit |
-| R4 | ✅ Works | Model exports and answered a 25-frame request in a local test |
-| R5, R6 | ⚠️ Partial | Logic exists, but failed batches are silently lost |
-| R7 | ⚠️ Partial | No ECR repositories, and a clean `terraform apply` is expected to fail |
-| R8 | ❔ Unverified | Needs a check in the AWS account |
-| R9 | ❌ Broken | Can never scale beyond one pod |
-| R10 | ⚠️ Partial | Cannot do a first deployment. GitHub shows no runs |
+| Requirement | Code | Tested locally | Tested on AWS |
+|---|---|---|---|
+| R1 to R3: stream, Kafka, batches of 25 | ✅ | ✅ | ❌ |
+| R4 to R6: inference, consumer, S3 images | ✅ | ✅ | ❌ |
+| R7: infrastructure as code | ✅ | ⚠️ Validated only | ❌ |
+| R8: AWS account and reviewer access | Manual step | n/a | ❔ Unverified |
+| R9: autoscaling on Kafka lag | ✅ | ⚠️ Scaling decision only | ❌ |
+| R10: CI/CD pipeline | ✅ | ❌ Needs GitHub and AWS | ❌ |

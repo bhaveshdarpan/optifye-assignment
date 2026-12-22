@@ -1,70 +1,56 @@
-# video-streaming-and-inference
+# Video ingestion and inference
 
-A small sample project demonstrating a microservice pipeline for video/frame streaming and inference,
-with Terraform-managed AWS infrastructure and Kubernetes deployment manifests.
+Reads an RTSP stream, sends frames through Kafka, detects objects in batches of 25 on Kubernetes, and saves annotated images to S3.
 
-**Services (streaming pipeline)**
+| Document | Content |
+|---|---|
+| [PRD](docs/PRD.md) | Requirements and success criteria |
+| [HLD](docs/HLD.md) | Architecture, data flow, scaling, cost |
+| [LLD](docs/LLD.md) | Contracts, behaviour, issues found, test status |
+| [Account and cost](docs/AWS_ACCOUNT_AND_COST.md) | Reviewer access and budget |
+| [KEDA](docs/KEDA_KAFKA_LAG.md) | Autoscaling on Kafka lag |
 
-- **Frame Publisher:** reads video frames and publishes them as messages to a broker (services/frame-publisher).
-- **Consumer:** subscribes to the broker, processes/forwards frames and prepares inference requests (services/consumer-service).
-- **Inference:** exposes an API that runs model inference on incoming frames (services/inference-service).
+## Layout
 
-These components are intended to work together: the publisher produces frames, the consumer consumes frames and forwards them (or stores them), and the inference service performs model predictions.
+- `services/frame-publisher`: RTSP to Kafka, one message per frame
+- `services/consumer-service`: batches frames, calls inference, annotates, uploads to S3
+- `services/inference-service`: YOLOv8n on ONNX Runtime, CPU only
+- `infrastructure/terraform`: VPC, EKS, MSK, ECR, S3, RTSP server, GitHub deploy role
+- `infrastructure/kubernetes`: manifest templates, filled in by `scripts/render_manifests.py`. Do not apply them directly.
+- `.github/workflows/deploy.yaml`: tests on pull requests, deploys from `main`
 
-**Video streaming service**
+## Deploy
 
-- The frame-publisher implements a simple streaming client that captures or reads frames and sends them to the configured topic/endpoint.
-- Out-of-the-box this project targets a Kafka-compatible broker (AWS MSK in infra) but can be adapted to other transports.
-- Check `services/*/requirements.txt` for Python deps and `Dockerfile` for containerization details.
+1. With AWS credentials set, create the infrastructure. This starts billing.
 
-**Terraform resources (infrastructure/terraform)**
+   ```bash
+   terraform -chdir=infrastructure/terraform init
+   ```
 
-- **EKS:** Managed Kubernetes cluster to run the services.
-- **MSK:** Managed Kafka cluster used as the message broker for frame streams.
-- **S3:** Object storage for artifacts, model files, or archived frames.
-- **Other:** IAM roles, security groups and networking resources required by the above (see `main.tf`, `eks.tf`, `msk.tf`, `s3.tf`).
-- `outputs.tf` exposes key values (cluster name, MSK endpoints, S3 buckets) that are useful when templating k8s manifests or CI pipelines.
-- Configure your environment in `terraform.tfvars`; do not commit secrets or credentials.
+   ```bash
+   terraform -chdir=infrastructure/terraform apply
+   ```
 
-**Kubernetes deployment (infrastructure/kubernetes)**
+2. In GitHub, set the repository variable `AWS_DEPLOY_ROLE_ARN` to the `github_deploy_role_arn` output (Settings > Secrets and variables > Actions > Variables).
+3. Push to `main`, or run the workflow by hand. Images appear in the bucket under `annotated/`.
+4. Destroy everything after the demo.
 
-- Manifests for publisher, consumer and inference services are in `infrastructure/kubernetes` (deployment YAMLs and variations).
-- Use `kubectl apply -f infrastructure/kubernetes/` to deploy, or the convenience script: [scripts/deploy-k8s.ps1](scripts/deploy-k8s.ps1).
-- Typical workflow:
-  1. Provision infra with Terraform (EKS, MSK, S3).
-  2. Build and push container images to a registry accessible by the cluster.
-  3. Update k8s manifests with image tags and broker endpoints (from Terraform outputs).
-  4. Apply manifests to the cluster.
+   ```bash
+   terraform -chdir=infrastructure/terraform destroy
+   ```
 
-**Configuration**
+If you deploy from a fork, also set the Terraform variable `github_repository`.
 
-- No account IDs, broker URLs, or bucket names are hardcoded. All such values come from environment variables or from Terraform/deploy script output.
-- For local runs and tests, copy [env.example](env.example) to `.env` and set `KAFKA_BOOTSTRAP`, `S3_BUCKET`, etc. Required in production: `KAFKA_BOOTSTRAP`, `S3_BUCKET` (consumer); `KAFKA_BOOTSTRAP` (publisher).
-- CI/CD: set repository variables `AWS_REGION` and `EKS_CLUSTER` (Settings > Secrets and variables > Actions) to override workflow defaults.
+## Test
 
-**Quick start (local / dev)**
+From a service's folder, with Python 3.11:
 
-- Prereqs: `docker`, `python3`, `kubectl` (if using k8s), `terraform`, AWS CLI (for cloud deploys).
-- Set required env (see [env.example](env.example)); then run services locally:
-  - `python services/frame-publisher/publisher.py`
-  - `python services/consumer-service/consumer.py`
-  - `python services/inference-service/app.py`
-- Build Docker images:
-  - `docker build -t frame-publisher:local services/frame-publisher`
-  - `docker build -t consumer-service:local services/consumer-service`
-  - `docker build -t inference-service:local services/inference-service`
+```bash
+pip install -r requirements.txt -r ../requirements-dev.txt
+```
 
-**Files of interest**
+```bash
+python -m pytest
+```
 
-- `services/frame-publisher` — publisher implementation, `publisher.py` and `Dockerfile`.
-- `services/consumer-service` — consumer logic and `Dockerfile`.
-- `services/inference-service` — inference API and `Dockerfile`.
-- `infrastructure/terraform` — Terraform modules and resource definitions.
-- `infrastructure/kubernetes` — Kubernetes manifests and deployment variants.
-- `scripts/deploy-k8s.ps1` — convenience script for applying k8s manifests (PowerShell).
-
-**Notes & next steps**
-
-- Before applying Terraform, set AWS credentials and review `terraform.tfvars`.
-- Manifests in `infrastructure/kubernetes/*.yaml` use placeholders (`<ECR_REGISTRY>`, `<MSK_BOOTSTRAP_SERVERS>`, etc.). Run [scripts/deploy-k8s.ps1](scripts/deploy-k8s.ps1) from the repo root to substitute Terraform outputs and generate `*-final.yaml` (then apply those). The script reads from `infrastructure/terraform` and optionally uses the RTSP server private IP from Terraform.
-- **BONUS – Kafka-lag autoscaling:** To scale the inference Deployment on Kafka consumer lag, install [KEDA](https://keda.sh) and apply the ScaledObject; see [docs/KEDA_KAFKA_LAG.md](docs/KEDA_KAFKA_LAG.md).
+To run the services locally you need a Kafka broker and an RTSP stream. See [env.example](env.example).

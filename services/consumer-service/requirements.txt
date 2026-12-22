@@ -1,5 +1,8 @@
-kafka-python==2.0.2
+# 2.0.2 silently skips records when partitions are paused and resumed
+kafka-python==2.3.3
 httpx==0.25.1
 opencv-python-headless==4.9.0.80
 boto3==1.29.0
 numpy==1.24.3
+# Native checksums. Without it, kafka-python spends most of its CPU time on them
+crc32c==2.9.post0

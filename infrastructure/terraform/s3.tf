@@ -1,6 +1,9 @@
 resource "aws_s3_bucket" "inference_results" {
   bucket = "${var.cluster_name}-inference-results-${random_id.suffix.hex}"
 
+  # Demo only: lets terraform destroy remove the bucket with images still in it.
+  force_destroy = true
+
   tags = {
     Name        = "${var.cluster_name}-inference-results"
     Environment = var.environment
