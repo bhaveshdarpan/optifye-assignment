@@ -73,5 +73,5 @@ variable "eks_version" {
 variable "github_repository" {
   description = "GitHub repository allowed to deploy, as owner/name"
   type        = string
-  default     = "bhaveshdarpan/optifye-assignment"
+  default     = "bhaveshdarpan/realtime-video-inference"
 }
