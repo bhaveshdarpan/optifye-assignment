@@ -63,3 +63,9 @@ variable "rtsp_instance_type" {
   type        = string
   default     = "t3.micro"
 }
+
+variable "ci_principal_arn" {
+  description = "IAM user or role ARN used by CI. Leave empty if CI uses the same identity as Terraform"
+  type        = string
+  default     = ""
+}

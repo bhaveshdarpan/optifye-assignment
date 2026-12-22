@@ -16,6 +16,8 @@ metadata:
   namespace: default
 spec:
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: consumer-service
@@ -27,7 +29,7 @@ spec:
       serviceAccountName: consumer-sa
       containers:
         - name: consumer
-          image: <ECR_REGISTRY>/consumer-service:latest
+          image: <ECR_REGISTRY>/consumer-service:<IMAGE_TAG>
           envFrom:
             - configMapRef:
                 name: consumer-config

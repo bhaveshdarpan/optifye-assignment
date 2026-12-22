@@ -67,6 +67,7 @@ $kafkaTopic         = if ($env:KAFKA_TOPIC) { $env:KAFKA_TOPIC } else { "video-f
 $kafkaConsumerGroup = if ($env:KAFKA_CONSUMER_GROUP) { $env:KAFKA_CONSUMER_GROUP } else { "inference-consumer-group" }
 $inferenceUrl       = if ($env:INFERENCE_URL) { $env:INFERENCE_URL } else { "http://inference-service:8000" }
 $batchSize          = if ($env:BATCH_SIZE) { $env:BATCH_SIZE } else { "25" }
+$imageTag           = if ($env:IMAGE_TAG) { $env:IMAGE_TAG } else { "latest" }
 $fps                = if ($env:FPS) { $env:FPS } else { "30" }
 
 Write-Host "`n=== Installing KEDA ===" -ForegroundColor Cyan
@@ -112,6 +113,7 @@ foreach ($file in $files) {
 
     $content = $content -replace '<ACCOUNT_ID>', $accountId
     $content = $content -replace '<ECR_REGISTRY>', $ecrRegistry
+    $content = $content -replace '<IMAGE_TAG>', $imageTag
     $content = $content -replace '<MSK_BOOTSTRAP_SERVERS>', $kafkaBootstrap
     $content = $content -replace '<S3_BUCKET_NAME>', $s3Bucket
     $content = $content -replace '<IAM_ROLE_ARN>', $iamRoleArn

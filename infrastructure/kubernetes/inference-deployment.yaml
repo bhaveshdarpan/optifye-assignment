@@ -5,6 +5,12 @@ metadata:
   namespace: default
 spec:
   replicas: 1
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      # A surge pod does not fit on a single small node.
+      maxSurge: 0
+      maxUnavailable: 1
   selector:
     matchLabels:
       app: inference-service
@@ -15,7 +21,7 @@ spec:
     spec:
       containers:
         - name: inference
-          image: <ECR_REGISTRY>/inference-service:latest
+          image: <ECR_REGISTRY>/inference-service:<IMAGE_TAG>
           ports:
             - containerPort: 8000
               name: http

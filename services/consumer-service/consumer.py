@@ -19,6 +19,8 @@ logger = logging.getLogger(__name__)
 KAFKA_BOOTSTRAP = os.getenv('KAFKA_BOOTSTRAP')
 KAFKA_TOPIC = os.getenv('KAFKA_TOPIC', 'video-frames')
 KAFKA_CONSUMER_GROUP = os.getenv('KAFKA_CONSUMER_GROUP', 'inference-consumer-group')
+# SSL for MSK, PLAINTEXT for a local broker
+KAFKA_SECURITY_PROTOCOL = os.getenv('KAFKA_SECURITY_PROTOCOL', 'SSL')
 INFERENCE_URL = os.getenv('INFERENCE_URL', 'http://inference-service:8000')
 S3_BUCKET = os.getenv('S3_BUCKET')
 AWS_REGION = os.getenv('AWS_REGION', '')
@@ -161,16 +163,18 @@ async def process_batch_async(batch_data):
 
 def main():
     _check_required()
-    ssl_context = ssl.create_default_context()
-    ssl_context.check_hostname = False
-    ssl_context.verify_mode = ssl.CERT_NONE
+    ssl_context = None
+    if KAFKA_SECURITY_PROTOCOL == 'SSL':
+        ssl_context = ssl.create_default_context()
+        ssl_context.check_hostname = False
+        ssl_context.verify_mode = ssl.CERT_NONE
 
     consumer = KafkaConsumer(
         KAFKA_TOPIC,
         bootstrap_servers=KAFKA_BOOTSTRAP.split(','),
         group_id=KAFKA_CONSUMER_GROUP,
         value_deserializer=lambda m: json.loads(m.decode('utf-8')),
-        security_protocol="SSL",
+        security_protocol=KAFKA_SECURITY_PROTOCOL,
         ssl_context=ssl_context,
         auto_offset_reset='latest',
         enable_auto_commit=True,

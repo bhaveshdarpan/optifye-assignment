@@ -1,8 +1,6 @@
-data "aws_caller_identity" "current" {}
-
 module "eks" {
   source  = "terraform-aws-modules/eks/aws"
-  version = "~> 19.16"
+  version = "~> 20.31"
 
   cluster_name    = var.cluster_name
   cluster_version = "1.33"
@@ -10,6 +8,23 @@ module "eks" {
   vpc_id                         = module.vpc.vpc_id
   subnet_ids                     = module.vpc.private_subnets
   cluster_endpoint_public_access = true
+
+  # Whoever runs Terraform becomes cluster admin through an EKS access entry.
+  authentication_mode                      = "API_AND_CONFIG_MAP"
+  enable_cluster_creator_admin_permissions = true
+
+  # Only needed when CI deploys with a different IAM identity than Terraform.
+  access_entries = var.ci_principal_arn == "" ? {} : {
+    ci = {
+      principal_arn = var.ci_principal_arn
+      policy_associations = {
+        admin = {
+          policy_arn   = "arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy"
+          access_scope = { type = "cluster" }
+        }
+      }
+    }
+  }
 
   eks_managed_node_groups = {
     inference_nodes = {
@@ -51,22 +66,6 @@ module "eks" {
 
   tags = {
     Name = var.cluster_name
-  }
-}
-
-resource "aws_eks_access_entry" "admin" {
-  cluster_name  = module.eks.cluster_name
-  principal_arn = data.aws_caller_identity.current.arn
-  type          = "STANDARD"
-}
-
-resource "aws_eks_access_policy_association" "admin_policy" {
-  cluster_name  = module.eks.cluster_name
-  policy_arn    = "arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy"
-  principal_arn = aws_eks_access_entry.admin.principal_arn
-
-  access_scope {
-    type = "cluster"
   }
 }
 

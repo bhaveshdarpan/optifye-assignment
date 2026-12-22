@@ -19,6 +19,8 @@ metadata:
     component: ingestion
 spec:
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: frame-publisher
@@ -30,7 +32,7 @@ spec:
     spec:
       containers:
         - name: publisher
-          image: <ECR_REGISTRY>/frame-publisher:latest
+          image: <ECR_REGISTRY>/frame-publisher:<IMAGE_TAG>
           imagePullPolicy: Always
 
           envFrom:
@@ -51,22 +53,26 @@ spec:
               memory: "1Gi"
               cpu: "500m"
 
+          # The publisher touches these files; see publisher.py.
+          startupProbe:
+            exec:
+              command: ["test", "-f", "/tmp/alive"]
+            periodSeconds: 5
+            failureThreshold: 24
+
+          # Main loop still running (also true while reconnecting to RTSP).
           livenessProbe:
             exec:
-              command:
-                - sh
-                - -c
-                - "pgrep -f publisher.py"
-            initialDelaySeconds: 60
+              command: ["sh", "-c", "[ $(( $(date +%s) - $(stat -c %Y /tmp/alive) )) -lt 120 ]"]
             periodSeconds: 30
             timeoutSeconds: 5
-            failureThreshold: 3
 
+          # A batch reached Kafka recently.
           readinessProbe:
             exec:
-              command: ["sh", "-c", "pgrep -f publisher.py"]
-            initialDelaySeconds: 30
+              command: ["sh", "-c", "[ $(( $(date +%s) - $(stat -c %Y /tmp/last_sent) )) -lt 60 ]"]
             periodSeconds: 10
+            timeoutSeconds: 5
 
       terminationGracePeriodSeconds: 30
 

@@ -59,21 +59,21 @@ systemctl enable docker
 
 mkdir -p /media /opt/rtsp
 
-curl -sL -o /media/video.mp4 "https://www.w3schools.com/html/mov_bbb.mp4"
+curl -fsSL --retry 5 -o /media/video.mp4 "https://www.w3schools.com/html/mov_bbb.mp4"
 
-cat > /opt/rtsp/rtsp-simple-server.yml << 'CONFIG'
+# MediaMTX cannot read files directly: FFmpeg loops the MP4 and publishes it to this path.
+cat > /opt/rtsp/mediamtx.yml << 'CONFIG'
 paths:
   media:
-    source: file:///media/video.mp4
-    runOnInit: loop         
-    runOnInitRestart: yes   
+    runOnInit: ffmpeg -re -stream_loop -1 -i /media/video.mp4 -an -c:v copy -f rtsp -rtsp_transport tcp rtsp://localhost:$RTSP_PORT/$MTX_PATH
+    runOnInitRestart: yes
 CONFIG
 
 docker run -d --restart unless-stopped --name rtsp \
   -p 8554:8554 \
-  -v /media:/media \
-  -v /opt/rtsp/rtsp-simple-server.yml:/rtsp-simple-server.yml \
-  aler9/rtsp-simple-server
+  -v /media:/media:ro \
+  -v /opt/rtsp/mediamtx.yml:/mediamtx.yml:ro \
+  bluenviron/mediamtx:1.9.3-ffmpeg
 EOT
 }
 
