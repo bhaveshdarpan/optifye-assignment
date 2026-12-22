@@ -1,15 +1,29 @@
-data "aws_caller_identity" "current" {}
-
 module "eks" {
   source  = "terraform-aws-modules/eks/aws"
-  version = "~> 19.16"
+  version = "~> 20.31"
 
   cluster_name    = var.cluster_name
-  cluster_version = "1.33"
+  cluster_version = var.eks_version
 
   vpc_id                         = module.vpc.vpc_id
   subnet_ids                     = module.vpc.private_subnets
   cluster_endpoint_public_access = true
+
+  # Whoever runs Terraform becomes cluster admin through an EKS access entry.
+  authentication_mode                      = "API_AND_CONFIG_MAP"
+  enable_cluster_creator_admin_permissions = true
+
+  access_entries = {
+    github_deploy = {
+      principal_arn = aws_iam_role.github_deploy.arn
+      policy_associations = {
+        admin = {
+          policy_arn   = "arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy"
+          access_scope = { type = "cluster" }
+        }
+      }
+    }
+  }
 
   eks_managed_node_groups = {
     inference_nodes = {
@@ -54,22 +68,6 @@ module "eks" {
   }
 }
 
-resource "aws_eks_access_entry" "admin" {
-  cluster_name  = module.eks.cluster_name
-  principal_arn = data.aws_caller_identity.current.arn
-  type          = "STANDARD"
-}
-
-resource "aws_eks_access_policy_association" "admin_policy" {
-  cluster_name  = module.eks.cluster_name
-  policy_arn    = "arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy"
-  principal_arn = aws_eks_access_entry.admin.principal_arn
-
-  access_scope {
-    type = "cluster"
-  }
-}
-
 resource "aws_security_group" "eks_nodes" {
   name_prefix = "${var.cluster_name}-eks-nodes-"
   description = "Security group for EKS worker nodes"
@@ -81,30 +79,6 @@ resource "aws_security_group" "eks_nodes" {
     protocol    = "tcp"
     self        = true
     description = "Allow node to node communication"
-  }
-
-  ingress {
-    from_port       = 9092
-    to_port         = 9092
-    protocol        = "tcp"
-    security_groups = [aws_security_group.msk.id]
-    description     = "Allow Kafka access"
-  }
-
-  ingress {
-    from_port       = 9094
-    to_port         = 9094
-    protocol        = "tcp"
-    security_groups = [aws_security_group.msk.id]
-    description     = "Allow Kafka TLS access"
-  }
-
-  ingress {
-    from_port   = 8554
-    to_port     = 8554
-    protocol    = "tcp"
-    cidr_blocks = [module.vpc.vpc_cidr_block]
-    description = "Allow RTSP traffic from VPC"
   }
 
   egress {
@@ -172,7 +146,7 @@ resource "aws_iam_policy" "s3_access" {
 
 output "eks_cluster_id" {
   description = "EKS cluster ID"
-  value       = module.eks.cluster_id
+  value       = module.eks.cluster_name
 }
 
 output "eks_cluster_endpoint" {

@@ -4,11 +4,14 @@ metadata:
   name: frame-publisher-config
   namespace: default
 data:
+  STREAM_ID: "<STREAM_ID>"
   KAFKA_TOPIC: "<KAFKA_TOPIC>"
+  KAFKA_BOOTSTRAP: "<MSK_BOOTSTRAP_SERVERS>"
+  RTSP_URL: "<RTSP_URL>"
   BATCH_SIZE: "<BATCH_SIZE>"
   FPS: "<FPS>"
-
 ---
+# Exactly one replica per stream: a second one would duplicate every frame.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -16,9 +19,10 @@ metadata:
   namespace: default
   labels:
     app: frame-publisher
-    component: ingestion
 spec:
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: frame-publisher
@@ -26,67 +30,38 @@ spec:
     metadata:
       labels:
         app: frame-publisher
-        component: ingestion
+      annotations:
+        config-hash: "<CONFIG_HASH>"
     spec:
       containers:
         - name: publisher
-          image: <ECR_REGISTRY>/frame-publisher:latest
-          imagePullPolicy: Always
-
+          image: <ECR_REGISTRY>/frame-publisher:<IMAGE_TAG>
           envFrom:
             - configMapRef:
                 name: frame-publisher-config
-
-          env:
-            - name: RTSP_URL
-              value: "<RTSP_URL>"
-            - name: KAFKA_BOOTSTRAP
-              value: "<MSK_BOOTSTRAP_SERVERS>"
-
           resources:
             requests:
               memory: "512Mi"
               cpu: "250m"
             limits:
               memory: "1Gi"
-              cpu: "500m"
-
+              cpu: "1000m"
+          # The publisher touches these files; see publisher.py.
+          startupProbe:
+            exec:
+              command: ["test", "-f", "/tmp/alive"]
+            periodSeconds: 5
+            failureThreshold: 24
+          # Main loop still running (also true while reconnecting to RTSP).
           livenessProbe:
             exec:
-              command:
-                - sh
-                - -c
-                - "pgrep -f publisher.py"
-            initialDelaySeconds: 60
+              command: ["sh", "-c", "[ $(( $(date +%s) - $(stat -c %Y /tmp/alive) )) -lt 120 ]"]
             periodSeconds: 30
             timeoutSeconds: 5
-            failureThreshold: 3
-
+          # A frame reached Kafka recently.
           readinessProbe:
             exec:
-              command: ["sh", "-c", "pgrep -f publisher.py"]
-            initialDelaySeconds: 30
+              command: ["sh", "-c", "[ -f /tmp/last_sent ] && [ $(( $(date +%s) - $(stat -c %Y /tmp/last_sent) )) -lt 60 ]"]
             periodSeconds: 10
-
+            timeoutSeconds: 5
       terminationGracePeriodSeconds: 30
-
----
-apiVersion: autoscaling/v2
-kind: HorizontalPodAutoscaler
-metadata:
-  name: frame-publisher-hpa
-  namespace: default
-spec:
-  scaleTargetRef:
-    apiVersion: apps/v1
-    kind: Deployment
-    name: frame-publisher
-  minReplicas: 1
-  maxReplicas: 3
-  metrics:
-    - type: Resource
-      resource:
-        name: cpu
-        target:
-          type: Utilization
-          averageUtilization: 70

@@ -1,78 +1,111 @@
 name: Build and Deploy to EKS
 
 on:
+  pull_request:
   push:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+
 env:
   AWS_REGION: ${{ vars.AWS_REGION || 'ap-south-1' }}
   EKS_CLUSTER: ${{ vars.EKS_CLUSTER || 'optifye-cluster' }}
+  KEDA_VERSION: 2.21.2
 
 jobs:
-  build-and-deploy:
+  test-services:
     runs-on: ubuntu-latest
-
+    strategy:
+      matrix:
+        service: [frame-publisher, consumer-service, inference-service]
+    defaults:
+      run:
+        working-directory: services/${{ matrix.service }}
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -r requirements.txt -r ../requirements-dev.txt
+      - run: python -m pytest
+
+  validate-terraform:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: infrastructure/terraform
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+      - run: terraform fmt -check
+      - run: terraform init -backend=false
+      - run: terraform validate
+
+  deploy:
+    needs: [test-services, validate-terraform]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # to sign in to AWS through OIDC
+    env:
+      IMAGE_TAG: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
 
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Login to Amazon ECR
         id: login-ecr
         uses: aws-actions/amazon-ecr-login@v2
 
-      - name: Build, tag, and push inference service
+      - name: Build and push images
         env:
           ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
-          IMAGE_TAG: ${{ github.sha }}
         run: |
-          cd services/inference-service
-          docker build -t $ECR_REGISTRY/inference-service:$IMAGE_TAG .
-          docker tag $ECR_REGISTRY/inference-service:$IMAGE_TAG $ECR_REGISTRY/inference-service:latest
-          docker push $ECR_REGISTRY/inference-service:$IMAGE_TAG
-          docker push $ECR_REGISTRY/inference-service:latest
+          for service in frame-publisher consumer-service inference-service; do
+            docker build -t "$ECR_REGISTRY/$service:$IMAGE_TAG" "services/$service"
+            docker push "$ECR_REGISTRY/$service:$IMAGE_TAG"
+          done
 
-      - name: Build, tag, and push consumer service
-        env:
-          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
-          IMAGE_TAG: ${{ github.sha }}
+      - name: Render manifests
         run: |
-          cd services/consumer-service
-          docker build -t $ECR_REGISTRY/consumer-service:$IMAGE_TAG .
-          docker tag $ECR_REGISTRY/consumer-service:$IMAGE_TAG $ECR_REGISTRY/consumer-service:latest
-          docker push $ECR_REGISTRY/consumer-service:$IMAGE_TAG
-          docker push $ECR_REGISTRY/consumer-service:latest
-
-      - name: Build, tag, and push frame publisher
-        env:
-          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
-          IMAGE_TAG: ${{ github.sha }}
-        run: |
-          cd services/frame-publisher
-          docker build -t $ECR_REGISTRY/frame-publisher:$IMAGE_TAG .
-          docker tag $ECR_REGISTRY/frame-publisher:$IMAGE_TAG $ECR_REGISTRY/frame-publisher:latest
-          docker push $ECR_REGISTRY/frame-publisher:$IMAGE_TAG
-          docker push $ECR_REGISTRY/frame-publisher:latest
+          # Written by Terraform (infrastructure/terraform/ssm.tf)
+          config=$(aws ssm get-parameter --name "/$EKS_CLUSTER/deploy-config" --query Parameter.Value --output text)
+          eval "$(jq -r 'to_entries[] | "export \(.key)=\(.value | @sh)"' <<< "$config")"
+          python3 scripts/render_manifests.py rendered
 
       - name: Update kubeconfig
+        run: aws eks update-kubeconfig --name "$EKS_CLUSTER" --region "$AWS_REGION"
+
+      - name: Install or upgrade KEDA
         run: |
-          aws eks update-kubeconfig --name ${{ env.EKS_CLUSTER }} --region ${{ env.AWS_REGION }}
+          helm upgrade --install keda keda --repo https://kedacore.github.io/charts \
+            --version "$KEDA_VERSION" --namespace keda --create-namespace --wait --timeout 5m
 
       - name: Deploy to EKS
-        env:
-          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
-          IMAGE_TAG: ${{ github.sha }}
         run: |
-          kubectl set image deployment/inference-service inference=$ECR_REGISTRY/inference-service:$IMAGE_TAG
-          kubectl set image deployment/consumer-service consumer=$ECR_REGISTRY/consumer-service:$IMAGE_TAG
-          kubectl set image deployment/frame-publisher publisher=$ECR_REGISTRY/frame-publisher:$IMAGE_TAG
-          kubectl rollout status deployment/inference-service --timeout=5m
-          kubectl rollout status deployment/consumer-service --timeout=5m
-          kubectl rollout status deployment/frame-publisher --timeout=5m
+          kubectl apply -f rendered/
+          for d in inference-service consumer-service frame-publisher; do
+            kubectl rollout status "deployment/$d" --timeout=5m
+          done
+
+      - name: Show cluster state and roll back on failure
+        if: failure()
+        run: |
+          kubectl get pods -A || true
+          kubectl describe pods -n default || true
+          for d in inference-service consumer-service frame-publisher; do
+            kubectl logs "deployment/$d" --tail=50 || true
+            # Fails harmlessly on a first deployment, which has no earlier revision
+            kubectl rollout undo "deployment/$d" || true
+          done

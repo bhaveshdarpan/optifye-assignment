@@ -1,35 +1,22 @@
+# Stage 1: export the model. PyTorch is only needed here.
+FROM python:3.11-slim AS export
+WORKDIR /export
+COPY requirements-export.txt .
+# Ultralytics pulls in the GUI build of OpenCV, which needs system libraries this image lacks
+RUN pip install --no-cache-dir -r requirements-export.txt \
+    && pip uninstall -y opencv-python \
+    && pip install --no-cache-dir --no-deps opencv-python-headless==4.9.0.80
+COPY export_model.py .
+RUN python export_model.py
+
+# Stage 2: the service
 FROM python:3.11-slim
-
 WORKDIR /app
-
-# Install system dependencies for OpenCV and ONNX
-RUN apt-get update && apt-get install -y \
-    libgl1 \
-    libglib2.0-0 \
-    libgomp1 \
-    && rm -rf /var/lib/apt/lists/*
-
 COPY requirements.txt .
-# Add onnxruntime to your requirements.txt
-RUN pip install --no-cache-dir -r requirements.txt onnxruntime onnxscript
-
-# Export the model to ONNX format during build
-# This avoids all PyTorch 2.6+ "Weights only load failed" errors
-RUN python3 -c "\
-import torch; \
-# Monkey-patch torch.load to revert to pre-2.6 behavior \
-orig_load = torch.load; \
-torch.load = lambda *args, **kwargs: orig_load(*args, **kwargs, weights_only=False); \
-from ultralytics import YOLO; \
-model = YOLO('yolov8n.pt'); \
-model.export(format='onnx')"
-
+RUN pip install --no-cache-dir -r requirements.txt
+COPY --from=export /export/yolov8n.onnx .
 COPY app.py .
-
-EXPOSE 8000
-
-# Add non-root user
-RUN useradd -m -u 1000 appuser && chown -R appuser:appuser /app
+RUN useradd -m -u 1000 appuser
 USER appuser
-
+EXPOSE 8000
 CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000"]

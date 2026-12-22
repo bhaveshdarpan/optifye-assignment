@@ -1,4 +1,3 @@
----
 apiVersion: keda.sh/v1alpha1
 kind: ScaledObject
 metadata:
@@ -8,15 +7,21 @@ spec:
   scaleTargetRef:
     name: inference-service
   minReplicaCount: 1
-  maxReplicaCount: 10
-  pollingInterval: 30
+  # Must equal the topic's partition count: KEDA never scales past it.
+  maxReplicaCount: 3
+  pollingInterval: 15
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleDown:
+          stabilizationWindowSeconds: 120
   triggers:
     - type: kafka
       metadata:
         bootstrapServers: <MSK_BOOTSTRAP_SERVERS>
         consumerGroup: <KAFKA_CONSUMER_GROUP>
         topic: <KAFKA_TOPIC>
-        lagThreshold: "5"
-        offsetResetPolicy: latest
+        # Frames per pod. Normal running holds up to about 50.
+        lagThreshold: "75"
+        offsetResetPolicy: earliest
         tls: enable
-        unsafeSsl: "true"

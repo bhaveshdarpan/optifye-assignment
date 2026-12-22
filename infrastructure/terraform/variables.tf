@@ -43,13 +43,13 @@ variable "eks_node_instance_type" {
 variable "eks_desired_capacity" {
   description = "Desired number of EKS worker nodes"
   type        = number
-  default     = 1
+  default     = 2
 }
 
 variable "eks_min_capacity" {
   description = "Minimum number of EKS worker nodes"
   type        = number
-  default     = 1
+  default     = 2
 }
 
 variable "eks_max_capacity" {
@@ -62,4 +62,16 @@ variable "rtsp_instance_type" {
   description = "EC2 instance type for RTSP demo video server"
   type        = string
   default     = "t3.micro"
+}
+
+variable "eks_version" {
+  description = "Kubernetes version. Use one in EKS standard support: extended support costs 6 times more"
+  type        = string
+  default     = "1.35"
+}
+
+variable "github_repository" {
+  description = "GitHub repository allowed to deploy, as owner/name"
+  type        = string
+  default     = "bhaveshdarpan/optifye-assignment"
 }

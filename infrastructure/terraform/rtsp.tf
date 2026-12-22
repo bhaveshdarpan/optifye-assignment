@@ -43,7 +43,7 @@ resource "aws_security_group_rule" "eks_to_rtsp" {
   from_port                = 8554
   to_port                  = 8554
   protocol                 = "tcp"
-  security_group_id        = aws_security_group.rtsp.id # The RTSP SG
+  security_group_id        = aws_security_group.rtsp.id      # The RTSP SG
   source_security_group_id = aws_security_group.eks_nodes.id # The EKS SG
   description              = "Allow EKS nodes to reach RTSP server"
 }
@@ -59,30 +59,30 @@ systemctl enable docker
 
 mkdir -p /media /opt/rtsp
 
-curl -sL -o /media/video.mp4 "https://www.w3schools.com/html/mov_bbb.mp4"
+curl -fsSL --retry 5 -o /media/video.mp4 "https://www.w3schools.com/html/mov_bbb.mp4"
 
-cat > /opt/rtsp/rtsp-simple-server.yml << 'CONFIG'
+# MediaMTX cannot read files directly: FFmpeg loops the MP4 and publishes it to this path.
+cat > /opt/rtsp/mediamtx.yml << 'CONFIG'
 paths:
   media:
-    source: file:///media/video.mp4
-    runOnInit: loop         
-    runOnInitRestart: yes   
+    runOnInit: ffmpeg -re -stream_loop -1 -i /media/video.mp4 -an -c:v copy -f rtsp -rtsp_transport tcp rtsp://localhost:$RTSP_PORT/$MTX_PATH
+    runOnInitRestart: yes
 CONFIG
 
 docker run -d --restart unless-stopped --name rtsp \
   -p 8554:8554 \
-  -v /media:/media \
-  -v /opt/rtsp/rtsp-simple-server.yml:/rtsp-simple-server.yml \
-  aler9/rtsp-simple-server
+  -v /media:/media:ro \
+  -v /opt/rtsp/mediamtx.yml:/mediamtx.yml:ro \
+  bluenviron/mediamtx:1.9.3-ffmpeg
 EOT
 }
 
 resource "aws_instance" "rtsp" {
-  ami                    = data.aws_ami.amazon_linux_2023.id
-  instance_type           = var.rtsp_instance_type
-  subnet_id               = module.vpc.public_subnets[0]
-  vpc_security_group_ids  = [aws_security_group.rtsp.id]
-  user_data               = local.rtsp_user_data
+  ami                         = data.aws_ami.amazon_linux_2023.id
+  instance_type               = var.rtsp_instance_type
+  subnet_id                   = module.vpc.public_subnets[0]
+  vpc_security_group_ids      = [aws_security_group.rtsp.id]
+  user_data                   = local.rtsp_user_data
   user_data_replace_on_change = true
   associate_public_ip_address = true
 
